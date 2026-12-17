@@ -565,7 +565,7 @@ class EngineControl:
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        self._note_read(f)
+                        self._note_read(f, committed=True)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         if clock.pp(f[1], self.prefill_tok_s_mean or 0.0):
                             self._read_moved()
@@ -589,6 +589,7 @@ class EngineControl:
                     f = line.split()
                     if len(f) > 1 and f[1].isdigit():
                         clock.resume(f[1])
+                    yield None
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     self._last_done = line

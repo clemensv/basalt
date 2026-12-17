@@ -12,6 +12,23 @@
 
 namespace basalt::program::serve {
 
+template <class Clock>
+class PromptProgressReporter {
+public:
+    explicit PromptProgressReporter(typename Clock::time_point now) : last_at_(now) {}
+
+    bool ready(int64_t completed, typename Clock::time_point now) {
+        if (completed <= last_ || now - last_at_ < std::chrono::milliseconds(500)) return false;
+        last_ = completed;
+        last_at_ = now;
+        return true;
+    }
+
+private:
+    int64_t last_ = -1;
+    typename Clock::time_point last_at_;
+};
+
 /// A prompt may release control without consuming the serving loop's other commands.
 inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {
     for (auto it = lines.begin(); it != lines.end();) {

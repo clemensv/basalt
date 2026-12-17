@@ -497,7 +497,10 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     auto& credit = basalt::model::beside_credit();
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
+    PromptProgressReporter<Clock> progress(Clock::now());
     while (!done.load(std::memory_order_acquire)) {
+        const int64_t completed = reached.load(std::memory_order_relaxed);
+        if (progress.ready(completed, Clock::now())) progress_line("PP", completed);
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round

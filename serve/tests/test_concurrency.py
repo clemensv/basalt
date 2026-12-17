@@ -12,6 +12,7 @@ from serve.engine.mock import MockEngine
 from serve.engine.slots import AdmissionQueue
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.prompt import PromptText
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -185,6 +186,49 @@ class SlotRows(Slots):
     def busy_rows(self, count, what):
         self.wait_for(lambda: sum(r["is_processing"] for r in self.get("/slots")) == count, what)
         return [r for r in self.get("/slots") if r["is_processing"]]
+
+    def test_prefill_counters_belong_to_each_concurrent_request(self):
+        class Reading(MockEngine):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.progress_local = threading.local()
+                self.release = threading.Event()
+
+            def prompt_progress(self):
+                return getattr(self.progress_local, "state", {})
+
+            def _run(self, ids, max_new, sampling, cancel, embeddings=None):
+                if isinstance(ids, PromptText):
+                    ids = ids.ids()
+                is_alpha = b"alpha" in bytes(x & 255 for x in ids)
+                cache, committed = (2, 5) if is_alpha else (5, 11)
+                self.progress_local.state = {"cache": cache}
+                yield None
+                self.progress_local.state = {"cache": cache, "committed": committed, "read": committed + 1}
+                yield None
+                if not self.release.wait(10):
+                    raise TimeoutError("test did not release the prompt")
+                yield from super()._run(ids, max_new, sampling, cancel, embeddings)
+
+        self.Engine = Reading
+        self.start({"alpha": "done", "beta": "done"}, n=2)
+        threads, results = self.run_all([
+            lambda: self.chat("alpha"),
+            lambda: self.post("/v1/completions", {"model": "basalt", "prompt": "beta and a longer prompt",
+                                                  "max_tokens": 20}),
+        ])
+        self.addCleanup(self.engine.release.set)
+
+        def counters():
+            return sorted((r["reused"], r["prefill_done"]) for r in self.get("/slots")
+                          if r["is_processing"] and r["reused"] is not None and r["prefill_done"] is not None)
+
+        self.wait_for(lambda: counters() == [(2, 5), (5, 11)], "independent prompt counters")
+        self.engine.release.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertIsNotNone(results[0])
+        self.assertIsNotNone(results[1])
 
     def test_each_slot_names_its_request(self):
         self.start({"go": "word " * 80}, delay=0.03)

@@ -240,12 +240,14 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def prompt_progress(self) -> dict:
         return dict(getattr(self._tl, "state", None) or {})
 
-    def _note_read(self, f: list[str]) -> None:
+    def _note_read(self, f: list[str], committed: bool = False) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
         tl = self._tl
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
+        if committed:
+            state["committed"] = int(f[1])
         try:
             state["ms"] = float(f[3])
         except (IndexError, ValueError):

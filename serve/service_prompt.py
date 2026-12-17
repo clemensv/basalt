@@ -375,6 +375,24 @@ class ServicePrompt:
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
         return ids, self.thinking_on(kwargs, force), max_new
 
+    def _note_prompt(self, st):
+        progress = getattr(self.engine, "prompt_progress", None)
+        pp = progress() if callable(progress) else None
+        if not isinstance(pp, dict):
+            return
+        with self.status_lock:
+            if st.get("first_token") is not None:
+                return
+            prompt = int(st.get("prompt_tokens") or 0)
+            cache = pp.get("cache")
+            if st.get("reused") is None and isinstance(cache, int) and 0 <= cache <= prompt:
+                st["reused"] = cache
+            committed = pp.get("committed")
+            if isinstance(committed, int) and 0 <= committed <= prompt:
+                st["prefill_done"] = max(st.get("prefill_done") or 0, committed)
+            if st.get("reused") is not None:
+                st["prefill_done"] = max(st.get("prefill_done") or 0, st["reused"])
+
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
             s = self.status if st is None else st

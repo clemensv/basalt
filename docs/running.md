@@ -196,7 +196,10 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 - `/metrics` `experts_map`: `total` experts, and for each sampled one `tier` (0 VRAM, 1 peer card, 2 RAM, 3 file),
   `routed` (decode lookups a second, 0 once nothing runs) and `recent` (its lookups, fading by 0.85 a second).
 - `/slots` per slot: `started` (epoch seconds), `path` (the endpoint) and `prompt_ms` (the read time) of the running request;
-  for its current or last request `accept_pos` (drafts accepted over offered by draft position) and `accept_hist` (tokens per
+  `reused` is the request's original cached prefix, and `prefill_done` includes that prefix plus completed prompt work.
+  Both are unknown until reported by the engine; progress advances at completed chunk boundaries, including while other
+  slots decode. An interrupted and resumed read keeps its original cache count.
+  For its current or last request it shows `accept_pos` (drafts accepted over offered by draft position) and `accept_hist` (tokens per
   decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
   (a bus copy or another card) and `cpu`, with `lookups_s`, `peer_s` and `ram_s` a second. A batch window several slots share
   counts its lookups for each of them; a model whose slots run through the stages of `gpu-mode split` counts none per slot.

@@ -190,9 +190,10 @@ class EngineLines(unittest.TestCase):
         seen = []
         for x in eng._control(threading.Event(), lambda t: None):
             seen.append(eng.prompt_progress())
-        self.assertEqual(seen, [{"cache": 30, "read": 40, "total": 100, "ms": 12.0},
-                                {"cache": 30, "read": 70, "total": 100, "ms": 30.0},
-                                {"cache": 30, "read": 100, "total": 100, "ms": 40.0}])
+        self.assertEqual(seen, [{"cache": 30},
+                                {"cache": 30, "read": 40, "committed": 40, "total": 100, "ms": 12.0},
+                                {"cache": 30, "read": 70, "committed": 40, "total": 100, "ms": 30.0},
+                                {"cache": 30, "read": 100, "committed": 100, "total": 100, "ms": 40.0}])
         eng._reset_read()
         self.assertEqual(eng.prompt_progress(), {})
 
@@ -206,6 +207,40 @@ class EngineLines(unittest.TestCase):
         t.join()
         self.assertEqual(other, [{}])
         self.assertEqual(eng.progress, (40, 100))                        # the shared figure /slots reads
+
+
+class SlotProgress(unittest.TestCase):
+    def test_partial_resume_keeps_original_cache_and_committed_progress(self):
+        tok = ByteTokenizer()
+        eng = ReadingEngine(tok, "ok", max_context=CTX, batch=2)
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st = {"prompt_tokens": 100, "first_token": None, "reused": None, "prefill_done": None}
+
+        eng.tl.state = {"cache": 10, "committed": 30, "read": 45}
+        svc._note_prompt(st)
+        self.assertEqual((st["reused"], st["prefill_done"]), (10, 30))
+        eng.tl.state = {"cache": 30, "committed": 50, "read": 70}
+        svc._note_prompt(st)
+        self.assertEqual((st["reused"], st["prefill_done"]), (10, 50))
+        eng.tl.state = {"cache": 30, "committed": 40}
+        svc._note_prompt(st)
+        self.assertEqual((st["reused"], st["prefill_done"]), (10, 50))
+
+    def test_missing_and_uncommitted_counters_are_not_fabricated(self):
+        tok = ByteTokenizer()
+        eng = ReadingEngine(tok, "ok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st = {"prompt_tokens": 100, "first_token": None, "reused": None, "prefill_done": None}
+
+        eng.tl.state = {"read": 45}
+        svc._note_prompt(st)
+        self.assertEqual((st["reused"], st["prefill_done"]), (None, None))
+        eng.tl.state = {"cache": 0}
+        svc._note_prompt(st)
+        self.assertEqual((st["reused"], st["prefill_done"]), (0, 0))
+        eng.tl.state = {"cache": 0, "committed": 120}
+        svc._note_prompt(st)
+        self.assertEqual((st["reused"], st["prefill_done"]), (0, 0))
 
 
 if __name__ == "__main__":
