@@ -14,6 +14,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <iterator>
 
@@ -63,77 +64,61 @@ void rebind_win_ptrs(SlotWin& w) {
 
 }  // namespace
 
+// Interlocked handshake, no mutex on the per-round path: one job in flight at a time. The serve thread publishes
+// (launch), the worker consumes and completes (done), the serve thread collects (wait_stage1). Waits use the
+// platform's atomic wait facility instead of a condition variable round-trip.
 struct Runtime::SplitPipe {
-    std::mutex mu;
-    std::condition_variable cv;
+    std::atomic<bool> pending{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> stop{false};
+    std::atomic<SplitPipeJob*> cur{nullptr};
     std::thread worker;
-    bool stop = false;
-    bool pending = false;
-    bool done = false;
-    std::unique_ptr<SplitPipeJob> cur;
 
     ~SplitPipe() { shutdown(); }
 
-    bool has_inflight() const { return cur != nullptr; }
+    bool has_inflight() const { return cur.load(std::memory_order_acquire) != nullptr; }
 
     bool slot_inflight(int b) const {
-        if (!cur) return false;
-        return std::find(cur->slots.begin(), cur->slots.end(), b) != cur->slots.end();
+        auto* c = cur.load(std::memory_order_acquire);
+        if (!c) return false;
+        return std::find(c->slots.begin(), c->slots.end(), b) != c->slots.end();
     }
 
     void ensure_worker() {
         if (worker.joinable()) return;
-        stop = false;
+        stop.store(false, std::memory_order_relaxed);
         worker = std::thread([this] {
             for (;;) {
-                SplitPipeJob* job = nullptr;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [this] { return pending || stop; });
-                    if (stop && !pending) return;
-                    pending = false;
-                    job = cur.get();
-                }
+                pending.wait(false);
+                if (stop.load(std::memory_order_acquire) && !pending.load(std::memory_order_acquire)) return;
+                pending.store(false, std::memory_order_release);
+                SplitPipeJob* job = cur.load(std::memory_order_acquire);
                 job->res = job->ss[0]->decode_batch_stage1(job->ss.data(), job->rq.data(), (int) job->ss.size());
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    done = true;
-                }
-                cv.notify_one();
+                done.store(true, std::memory_order_release);
+                done.notify_one();
             }
         });
     }
 
     void launch(std::unique_ptr<SplitPipeJob> job) {
         ensure_worker();
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            cur = std::move(job);
-            done = false;
-            pending = true;
-        }
-        cv.notify_one();
+        auto* prev = cur.exchange(job.release(), std::memory_order_acq_rel);
+        delete prev;
+        done.store(false, std::memory_order_relaxed);
+        pending.store(true, std::memory_order_release);
+        pending.notify_one();
     }
 
     std::unique_ptr<SplitPipeJob> wait_stage1() {
-        std::unique_ptr<SplitPipeJob> out;
-        {
-            std::unique_lock<std::mutex> lk(mu);
-            if (!cur) return nullptr;
-            cv.wait(lk, [this] { return done; });
-            out = std::move(cur);
-            done = false;
-        }
-        return out;
+        if (!cur.load(std::memory_order_acquire)) return nullptr;
+        done.wait(false);
+        return std::unique_ptr<SplitPipeJob>(cur.exchange(nullptr, std::memory_order_acq_rel));
     }
 
     void shutdown() {
         if (!worker.joinable()) return;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv.notify_one();
+        stop.store(true, std::memory_order_release);
+        pending.notify_one();
         worker.join();
     }
 };
@@ -406,7 +391,7 @@ bool Runtime::batch_round() {
         if (!avail.empty() && !any_reading && all_pipe_ok(avail)) {
             if (cap <= 0) {
                 // Non-batching split model: pick the next slot round-robin after the in-flight one.
-                const int prev_slot = split_pipe_->cur->slots[0];
+                const int prev_slot = split_pipe_->cur.load(std::memory_order_acquire)->slots[0];
                 int next_b = avail[0];
                 for (int b : avail)
                     if (b > prev_slot) {
@@ -433,7 +418,7 @@ bool Runtime::batch_round() {
                 split_pipe_->launch(std::move(next_job));
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
-            const int total_act = (int) avail.size() + (int) split_pipe_->cur->slots.size();
+            const int total_act = (int) avail.size() + (int) split_pipe_->cur.load(std::memory_order_acquire)->slots.size();
             std::vector<SlotWin> wins;
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
