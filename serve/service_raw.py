@@ -101,6 +101,7 @@ class ServiceRaw:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
                                   slot=None, reused=None, prefill_done=None, thread=threading.get_ident(), api="completions",
+                                  request_id=live.id if live is not None else None,
                                   model=self.model)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
