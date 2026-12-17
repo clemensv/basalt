@@ -136,15 +136,23 @@ void SessionRuntime::print_info() {
 
 bool SessionRuntime::prompt_window_ready() {
     if (halted() || !batch_on()) return false;
+    if (!in_nonempty.load(std::memory_order_acquire))
+        return std::any_of(bs.begin(), bs.end(), [](const BSlot& s) { return s.active; });
     std::lock_guard<std::mutex> lk(in_mu);
-    return prompt_window_queue(in_lines, bs);
+    const bool ready = prompt_window_queue(in_lines, bs);
+    refresh_ingress_hint_locked();
+    return ready;
 }
 
 /// A window during a prompt read, beside a chunk or between two (prompt_read_queue).
 bool SessionRuntime::read_window_ready() {
     if (halted() || !batch_on()) return false;
+    if (!in_nonempty.load(std::memory_order_acquire))
+        return std::any_of(bs.begin(), bs.end(), [](const BSlot& s) { return s.active; });
     std::lock_guard<std::mutex> lk(in_mu);
-    return prompt_read_queue(in_lines, bs);
+    const bool ready = prompt_read_queue(in_lines, bs);
+    refresh_ingress_hint_locked();
+    return ready;
 }
 
 // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.

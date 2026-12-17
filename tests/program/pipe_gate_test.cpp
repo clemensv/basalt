@@ -22,6 +22,16 @@ int main() {
     // 1. nothing open: the land is true at once
     {
         PipeGate g;
+        g.close();   // a stray close must not wrap the open count below zero
+        CHECK(g.land(Ms(0)));
+    }
+    // A close without a matching open still clears this thread's entered marker.
+    {
+        PipeGate g;
+        g.enter();
+        CHECK(g.entered_here());
+        g.close();
+        CHECK(!g.entered_here());
         CHECK(g.land(Ms(0)));
     }
     // 2. one stage 1 on another thread: the land waits for its close
@@ -44,6 +54,26 @@ int main() {
         const auto t0 = std::chrono::steady_clock::now();
         CHECK(!g.land(Ms(2000)));
         CHECK(std::chrono::steady_clock::now() - t0 < Ms(1000));
+    }
+    // One timeout makes the gate sticky and wakes another thread before its own longer timeout.
+    {
+        PipeGate g;
+        g.open();
+        std::atomic<bool> other_started(false);
+        std::atomic<bool> other_landed(true);
+        std::chrono::steady_clock::duration other_elapsed{};
+        std::thread other([&] {
+            other_started.store(true, std::memory_order_release);
+            const auto t0 = std::chrono::steady_clock::now();
+            other_landed.store(g.land(Ms(1000)), std::memory_order_release);
+            other_elapsed = std::chrono::steady_clock::now() - t0;
+        });
+        while (!other_started.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::this_thread::sleep_for(Ms(20));
+        CHECK(!g.land(Ms(60)));
+        other.join();
+        CHECK(!other_landed.load(std::memory_order_acquire));
+        CHECK(other_elapsed < Ms(500));
     }
     // 4. the stage-1 thread lands on its own work: true at once, it does not wait for itself
     {

@@ -134,8 +134,11 @@ Flow SessionRequest::read_to(int64_t to) {
     const bool can_yield = yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
                            !rt_.bs[(size_t) yield_slot].active && rt_.session().prefill_yieldable();
     const auto yield_requested = [&] {
+        if (!runtime_.in_nonempty.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lock(runtime_.in_mu);
-        return prompt_yield_queue(runtime_.in_lines, yield_slot);
+        const bool requested = prompt_yield_queue(runtime_.in_lines, yield_slot);
+        runtime_.refresh_ingress_hint_locked();
+        return requested;
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
         rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host; the copy below reads it
@@ -420,11 +423,13 @@ bool SessionRequest::yield_admission() {
     const int b = runtime_.admit_slot;
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {
+        if (!runtime_.in_nonempty.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lk(runtime_.in_mu);
         const std::string want = "BYIELD " + std::to_string(b);
         auto it = std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want);
         if (it == runtime_.in_lines.end()) return false;
         runtime_.in_lines.erase(it);
+        runtime_.refresh_ingress_hint_locked();
     }
     runtime_.ckd_finish();
     BSlot& sb = runtime_.bs[(size_t) b];

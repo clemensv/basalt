@@ -61,6 +61,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <utility>
 
 namespace basalt::program::serve {
 
@@ -418,6 +419,14 @@ public:
     std::mutex in_mu{};
     std::condition_variable in_cv{};
     std::deque<std::string> in_lines{};
+    std::atomic<bool> in_nonempty{};   ///< lockless empty hint; the deque itself remains authoritative under in_mu
+    /// Queue writers hold in_mu. The hint is published after enqueue; readers still check the deque under the lock.
+    void enqueue_line_locked(std::string&& input) {
+        in_lines.push_back(std::move(input));
+        in_nonempty.store(true, std::memory_order_release);
+    }
+    /// Refresh after a dequeue or selective removal, while holding in_mu.
+    void refresh_ingress_hint_locked() { in_nonempty.store(!in_lines.empty(), std::memory_order_release); }
     bool in_eof{};
     std::atomic<bool> ram_stop{};
     uint64_t guard_floor{};
@@ -535,6 +544,9 @@ public:
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
     /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
     void slot_window_emit(int b, SlotWin& w);
+    /// Writes a ready group's slot lines together, in group order, before its draft pass.
+    void slot_window_emit_group(const std::vector<int>& slots, std::vector<SlotWin>& wins,
+                                const std::vector<size_t>& group);
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);

@@ -12,10 +12,33 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
+#include <charconv>
 #include <cstdlib>
 #include <iterator>
 
 namespace basalt::program::serve {
+
+std::string coalesce_slot_lines(const std::vector<SlotWin>& wins, const std::vector<size_t>& group) {
+    std::string lines;
+    for (const size_t i : group) {
+        const SlotWin& w = wins[i];
+        if (w.reading || w.emitted || w.line.empty()) continue;
+        lines += w.line;
+        lines.push_back('\n');
+    }
+    return lines;
+}
+
+namespace {
+
+template <class Integer>
+void append_decimal(std::string& out, Integer value) {
+    char buf[32];
+    const auto result = std::to_chars(buf, buf + sizeof buf, value);
+    out.append(buf, result.ptr);
+}
+
+}  // namespace
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
@@ -260,7 +283,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;
-    std::string line = emit_a >= 0 ? ("BT " + std::to_string(b)) : std::string();
+    std::string line;
+    if (emit_a >= 0) {
+        line = "BT ";
+        append_decimal(line, b);
+    }
+    std::string bp_lines;
     const char* fin = nullptr;
     const int64_t sent0 = sl.produced;
     if (sl.lp_top >= 0 && emit_a >= 0) {   // the kept rows' logprobs, read before the drafts touch the head
@@ -270,20 +298,25 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     for (int i = 0; i <= emit_a && fin == nullptr; ++i) {
         const int32_t y = out_[(size_t) i];
-        if (sl.lp_top >= 0)   // ahead of the BT line
-            basalt::protocol::emit_text("BP " + std::to_string(b) +
-                                        logprob_fields(lp_rows.data() + (size_t) i * basalt::kernels::kLogprobStride, y, sl.lp_top) + "\n");
+        if (sl.lp_top >= 0) {   // ahead of the BT line
+            bp_lines += "BP ";
+            append_decimal(bp_lines, b);
+            bp_lines += logprob_fields(lp_rows.data() + (size_t) i * basalt::kernels::kLogprobStride, y, sl.lp_top);
+            bp_lines.push_back('\n');
+        }
         sl.ids.push_back(i == 0 ? win_[0] : (w.tree_acc >= 0 ? out_[(size_t) i - 1] : win_[(size_t) i]));
         ++sl.produced;
         ++sl.p;
         sl.x = y;
         if (sl.sfx) sl.sfx->append(y);
-        line += " " + std::to_string(y);
+        line.push_back(' ');
+        append_decimal(line, y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
+    if (!bp_lines.empty()) basalt::protocol::emit_text(bp_lines);
     w.kept = emitted;
     if (w.kept == 0) {
         // Grammar dead-ended on row 0: commit row 0 (the previously emitted token) without emitting the forbidden pick.
@@ -323,10 +356,43 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
     double emit_ms_w = 0;
     {
         const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
-        if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
+        if (!w.line.empty()) {
+            w.line.push_back('\n');
+            basalt::protocol::emit_text(w.line);
+        }
     }
     gap_emit_ms += emit_ms_w;
     if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
+}
+
+// Every line in this group is ready now; one write keeps their order and completes before the drafts start.
+void Runtime::slot_window_emit_group(const std::vector<int>& slots, std::vector<SlotWin>& wins,
+                                     const std::vector<size_t>& group) {
+    if (group.size() <= 1) {
+        for (const size_t i : group) slot_window_emit(slots[i], wins[i]);
+        return;
+    }
+    size_t count = 0;
+    for (const size_t i : group) {
+        SlotWin& w = wins[i];
+        if (w.reading || w.emitted) continue;
+        if (w.line.empty()) w.emitted = true;
+        else ++count;
+    }
+    if (!count) return;
+    double emit_ms = 0;
+    {
+        const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms);
+        basalt::protocol::emit_text(coalesce_slot_lines(wins, group));
+    }
+    gap_emit_ms += emit_ms;
+    const double share = emit_ms / (double) count;
+    for (const size_t i : group) {
+        SlotWin& w = wins[i];
+        if (w.reading || w.emitted) continue;
+        w.emitted = true;
+        if (auto& timing = bs[(size_t) slots[i]].decode_timing) timing->emit_ms += share;
+    }
 }
 
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "basalt/log.hpp"
 #include "basalt/platform/format_check.hpp"
@@ -17,8 +18,8 @@
 namespace basalt::protocol {
 
 /// Writes `line` (its newline included) to stdout in one call and flushes.
-inline void emit_text(const std::string& line) {
-    std::fwrite(line.data(), 1, line.size(), stdout);
+inline void emit_text(std::string_view line) {
+    if (!line.empty()) std::fwrite(line.data(), 1, line.size(), stdout);
     std::fflush(stdout);
 }
 

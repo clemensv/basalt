@@ -227,6 +227,7 @@ bool Runtime::next_line(std::string& out) {
     if (in_lines.empty()) return false;
     out = std::move(in_lines.front());
     in_lines.pop_front();
+    refresh_ingress_hint_locked();
     return true;
 }
 
@@ -234,12 +235,15 @@ bool Runtime::next_line(std::string& out) {
 int Runtime::next_line_within(std::string& out, int ms) {
     const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
-    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; });
+    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] {
+        return !in_lines.empty() || in_eof;
+    });
     gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (!came) return 0;
     if (in_lines.empty()) return -1;
     out = std::move(in_lines.front());
     in_lines.pop_front();
+    refresh_ingress_hint_locked();
     return 1;
 }
 
@@ -251,10 +255,12 @@ bool Runtime::halted() {
 }
 
 bool Runtime::try_next_line(std::string& out) {
+    if (!in_nonempty.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lk(in_mu);
     if (in_lines.empty()) return false;
     out = std::move(in_lines.front());
     in_lines.pop_front();
+    refresh_ingress_hint_locked();
     return true;
 }
 
@@ -294,6 +300,7 @@ int Runtime::init_protocol() {
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running
 
     in_eof = false;
+    in_nonempty.store(false, std::memory_order_release);
     // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
     // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
     reader_stop_.store(false);
@@ -458,13 +465,13 @@ int Runtime::init_protocol() {
                 l = rewritten;
                 if (!framed) {   // the input ended inside the payload: report it
                     std::lock_guard<std::mutex> lk(in_mu);
-                    in_lines.push_back(l);
+                    enqueue_line_locked(std::move(l));
                     in_cv.notify_one();
                     break;
                 }
             }
             std::lock_guard<std::mutex> lk(in_mu);
-            in_lines.push_back(l);
+            enqueue_line_locked(std::move(l));
             in_cv.notify_one();
         }
         stdin_lost.store(true);

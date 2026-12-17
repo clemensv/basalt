@@ -1,14 +1,8 @@
 // tests/concurrency/split_pipe_teardown_order_test.cpp - the split-pipeline worker's teardown ordering.
 //
-// The serving core's split pipeline (Runtime::SplitPipe, src/program/serve/batch_round.cpp:574) runs card-1
-// stage 1 on a worker thread against raw ModelSession* pointers captured at launch (make_job,
-// batch_round.cpp:827; the worker's call is batch_round.cpp:605), while the sessions live in the derived
-// runtime's members (SessionRuntime::sessions_, session_engine.cpp:1314). The worker must be joined before
-// those members die - an error return (run_requests' Flow::error, runtime.cpp:601-616) or an unwinding
-// exception destroys the derived members before ~Runtime's own stop_split_pipeline (runtime.cpp:21) would
-// join it, and the worker still inside decode_batch_stage1 would touch freed sessions. ~SessionRuntime
-// (session_engine.cpp:61) therefore joins the worker in the derived destructor, ahead of every member's
-// destruction; this test pins that ordering.
+// The serving core's split-pipeline worker runs stage 1 against raw session pointers while the sessions live
+// in the derived runtime. The worker must be joined before those members die: otherwise error unwinding can
+// free a session while decode_batch_stage1 still uses it. This test pins that ordering.
 //
 // SplitPipe is TU-local to batch_round.cpp and SessionRuntime needs a loaded model plus a two-card split,
 // so this test mirrors the structure exactly - a base whose destructor joins the worker, a derived whose
@@ -19,14 +13,14 @@
 //   (3) --demo-broken: the broken ordering lets the worker touch freed sessions - observable only under
 //       -fsanitize=address (heap-use-after-free); a non-ASan build skips it (exit 77).
 #include <atomic>
-#include <condition_variable>
 #include <cstdio>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "split_pipe_mailbox.hpp"
 
 // ASan detection, both compilers: GCC defines __SANITIZE_ADDRESS__; clang only has the builtin
 // __has_feature(address_sanitizer). --demo-broken runs only when the build actually carries ASan.
@@ -88,71 +82,49 @@ struct FakeSession {
     std::atomic<int64_t> destroyed_at{0};
 };
 
-// Mirrors Runtime::SplitPipe (src/program/serve/batch_round.cpp:574): the same mu/cv/stop/pending/done/cur
-// mechanics, the same worker loop (wait for pending||stop; a picked-up job always completes; exit only when
-// stop and nothing is pending), the same shutdown (stop, notify, join - an in-flight job finishes first,
-// batch_round.cpp:638). stage1 stands in for the worker's decode_batch_stage1 call (batch_round.cpp:605);
-// the real one is a model method, here it is injected so the test can gate it.
+// Uses the serving core's actual single-state mailbox and retained-job ownership. stage1 stands in for
+// decode_batch_stage1; it is injected here so the test can gate it deterministically.
 struct FakePipe {
     struct Job {
         std::vector<FakeSession*> ss;   // raw pointers, captured at launch - mirrors make_job's slot_session pointers
         std::vector<int> rq;            // per-slot decode positions - mirrors SplitPipeJob::rq
     };
     std::function<void(std::vector<FakeSession*>&, std::vector<int>&)> stage1;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::thread worker;
-    bool stop = false;
-    bool pending = false;
-    bool done = false;
+    basalt::program::serve::SplitPipeMailbox mailbox;
     std::unique_ptr<Job> cur;
+    std::thread worker;
 
     ~FakePipe() { shutdown(); }
 
     void ensure_worker() {
         if (worker.joinable()) return;
-        stop = false;
         worker = std::thread([this] {
-            for (;;) {
-                Job* job = nullptr;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [this] { return pending || stop; });
-                    if (stop && !pending) {
-                        g_worker_exited_at.store(++g_seq);   // the real worker just returns; the stamp is the mirror's
-                        return;
-                    }
-                    pending = false;
-                    job = cur.get();
-                }
+            while (mailbox.wait_for_job()) {
+                Job* job = cur.get();
                 stage1(job->ss, job->rq);   // runs unlocked, as the real stage 1 does (disjoint card)
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    done = true;
-                }
-                cv.notify_one();
+                mailbox.publish_done();
             }
+            g_worker_exited_at.store(++g_seq);   // the real worker just returns; the mirror stamps its exit
         });
     }
 
     void launch(std::unique_ptr<Job> job) {
         ensure_worker();
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            cur = std::move(job);
-            done = false;
-            pending = true;
-        }
-        cv.notify_one();
+        cur = std::move(job);
+        mailbox.publish_job();
+    }
+
+    std::unique_ptr<Job> wait_stage1() {
+        if (!cur || !mailbox.wait_for_done()) return nullptr;
+        std::unique_ptr<Job> completed = std::move(cur);
+        mailbox.drain();
+        return completed;
     }
 
     void shutdown() {
         if (!worker.joinable()) return;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv.notify_one();
+        std::unique_ptr<Job> completed = wait_stage1();
+        mailbox.stop();
         worker.join();
     }
 };
@@ -282,6 +254,42 @@ void test_shutdown_completes_inflight_job() {
     check(s.destroyed_at.load() == 0, "(2) the session outlived the shutdown - its owner destroys it next");
 }
 
+// (3) Stop changes the mailbox value even when there is no job to drain, so an idle atomic wait cannot miss it.
+void test_shutdown_wakes_idle_worker() {
+    reset_world();
+    FakePipe pipe;
+    pipe.ensure_worker();
+    pipe.shutdown();
+    check(g_worker_exited_at.load() != 0, "(3) shutdown woke and joined an idle worker");
+}
+
+// Reusing one worker exercises drain->publish without an extra drain wake; every collected job observes the
+// worker's writes, and shutdown then wakes the worker waiting after the final drain.
+void test_repeated_handoffs_then_idle_shutdown() {
+    reset_world();
+    FakePipe pipe;
+    FakeSession s;
+    pipe.stage1 = [&s](std::vector<FakeSession*>& ss, std::vector<int>& rq) {
+        ss[0]->payload[32] = static_cast<uint8_t>(ss[0]->payload[32] + 1);
+        ++rq[0];
+        ss[0]->stage1_done_at.store(++g_seq);
+    };
+    for (int i = 0; i < 8; ++i) {
+        auto job = std::make_unique<FakePipe::Job>();
+        job->ss.push_back(&s);
+        job->rq.push_back(i);
+        pipe.launch(std::move(job));
+        std::unique_ptr<FakePipe::Job> completed = pipe.wait_stage1();
+        check(completed != nullptr, "(4) each published job was collected");
+        if (completed) {
+            check(completed->rq[0] == i + 1, "(4) collected job contains the worker's request update");
+            check(s.payload[32] == static_cast<uint8_t>(0xA5 + i + 1), "(4) worker payload write is visible after collect");
+        }
+    }
+    pipe.shutdown();
+    check(g_worker_exited_at.load() != 0, "(4) idle worker exited after repeated handoffs");
+}
+
 #ifdef ASAN_BUILD
 // (3) The broken ordering, demonstrated: the runtime has no destructor, so the sessions are freed before
 // ~FakeBase joins the worker; the gate then opens and the worker's stage 1 writes through the dangling
@@ -334,6 +342,8 @@ int main(int argc, char** argv) {
     }
     test_fixed_teardown_joins_worker_before_sessions_die();
     test_shutdown_completes_inflight_job();
+    test_shutdown_wakes_idle_worker();
+    test_repeated_handoffs_then_idle_shutdown();
     if (failures != 0) {
         std::printf("split_pipe_teardown_order_test: %d failure(s)\n", failures);
         return 1;

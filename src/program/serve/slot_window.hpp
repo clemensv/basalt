@@ -44,4 +44,7 @@ struct SlotWin {
     basalt::core::WindowParts parts{};
 };
 
+/// The already-ready BT lines from `group`, concatenated in its slot order.
+std::string coalesce_slot_lines(const std::vector<SlotWin>& wins, const std::vector<size_t>& group);
+
 }  // namespace basalt::program::serve

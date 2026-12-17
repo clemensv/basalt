@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
 #include "prompt_parts.hpp"
+#include "split_pipe_mailbox.hpp"
 #include "state.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -15,6 +16,7 @@
 #include "basalt/protocol.hpp"
 
 #include <atomic>
+#include <cassert>
 #include <cstdlib>
 #include <iterator>
 
@@ -47,6 +49,61 @@ struct SplitPipeJob {
     basalt::model::Result res{};
 };
 
+struct BatchRoundScratch {
+    std::vector<int> want;
+    std::vector<basalt::model::ModelSession*> ss;
+    std::vector<basalt::model::DecodeRequest> rq;
+    std::vector<int> kept;
+    std::vector<basalt::model::ModelSession*> ds;
+    std::vector<int32_t> anchors;
+    std::vector<int64_t> dpos;
+    std::vector<int> dn;
+
+    void clear() {
+        // Clear requests before the windows they reference leave scope.
+        rq.clear();
+        ss.clear();
+        kept.clear();
+        ds.clear();
+        anchors.clear();
+        dpos.clear();
+        dn.clear();
+        want.clear();
+    }
+};
+
+thread_local BatchRoundScratch g_batch_round_scratch;
+thread_local bool g_batch_round_scratch_in_use = false;
+
+class BatchRoundScratchLease {
+public:
+    BatchRoundScratchLease() {
+        if (!g_batch_round_scratch_in_use) {
+            g_batch_round_scratch_in_use = true;
+            scratch_ = &g_batch_round_scratch;
+            global_ = true;
+        } else {
+            scratch_ = &local_;
+        }
+        scratch_->clear();
+    }
+
+    ~BatchRoundScratchLease() {
+        scratch_->clear();
+        if (global_) g_batch_round_scratch_in_use = false;
+    }
+
+    BatchRoundScratchLease(const BatchRoundScratchLease&) = delete;
+    BatchRoundScratchLease& operator=(const BatchRoundScratchLease&) = delete;
+
+    BatchRoundScratch& get() { return *scratch_; }
+
+private:
+    BatchRoundScratch local_;
+    BatchRoundScratch* scratch_ = nullptr;
+    bool global_ = false;
+};
+
 void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
     if (w.reading) {
@@ -68,57 +125,54 @@ void rebind_win_ptrs(SlotWin& w) {
 // (launch), the worker consumes and completes (done), the serve thread collects (wait_stage1). Waits use the
 // platform's atomic wait facility instead of a condition variable round-trip.
 struct Runtime::SplitPipe {
-    std::atomic<bool> pending{false};
-    std::atomic<bool> done{false};
-    std::atomic<bool> stop{false};
-    std::atomic<SplitPipeJob*> cur{nullptr};
+    SplitPipeMailbox mailbox;
+    std::unique_ptr<SplitPipeJob> job;
     std::thread worker;
 
     ~SplitPipe() { shutdown(); }
 
-    bool has_inflight() const { return cur.load(std::memory_order_acquire) != nullptr; }
+    bool has_inflight() const { return job != nullptr; }
+
+    SplitPipeJob* current() const { return job.get(); }
 
     bool slot_inflight(int b) const {
-        auto* c = cur.load(std::memory_order_acquire);
+        auto* c = job.get();
         if (!c) return false;
         return std::find(c->slots.begin(), c->slots.end(), b) != c->slots.end();
     }
 
     void ensure_worker() {
         if (worker.joinable()) return;
-        stop.store(false, std::memory_order_relaxed);
         worker = std::thread([this] {
-            for (;;) {
-                pending.wait(false);
-                if (stop.load(std::memory_order_acquire) && !pending.load(std::memory_order_acquire)) return;
-                pending.store(false, std::memory_order_release);
-                SplitPipeJob* job = cur.load(std::memory_order_acquire);
-                job->res = job->ss[0]->decode_batch_stage1(job->ss.data(), job->rq.data(), (int) job->ss.size());
-                done.store(true, std::memory_order_release);
-                done.notify_one();
+            while (mailbox.wait_for_job()) {
+                SplitPipeJob* current_job = job.get();
+                current_job->res = current_job->ss[0]->decode_batch_stage1(
+                    current_job->ss.data(), current_job->rq.data(), (int) current_job->ss.size());
+                mailbox.publish_done();
             }
         });
     }
 
     void launch(std::unique_ptr<SplitPipeJob> job) {
         ensure_worker();
-        auto* prev = cur.exchange(job.release(), std::memory_order_acq_rel);
-        delete prev;
-        done.store(false, std::memory_order_relaxed);
-        pending.store(true, std::memory_order_release);
-        pending.notify_one();
+        assert(mailbox.idle() && !this->job);
+        this->job = std::move(job);
+        mailbox.publish_job();
     }
 
     std::unique_ptr<SplitPipeJob> wait_stage1() {
-        if (!cur.load(std::memory_order_acquire)) return nullptr;
-        done.wait(false);
-        return std::unique_ptr<SplitPipeJob>(cur.exchange(nullptr, std::memory_order_acq_rel));
+        if (!job) return nullptr;
+        if (!mailbox.wait_for_done()) return nullptr;
+        std::unique_ptr<SplitPipeJob> completed = std::move(job);
+        mailbox.drain();
+        return completed;
     }
 
     void shutdown() {
         if (!worker.joinable()) return;
-        stop.store(true, std::memory_order_release);
-        pending.notify_one();
+        // A pending or running job owns pointers into sessions. Drain it before stopping the worker.
+        std::unique_ptr<SplitPipeJob> completed = wait_stage1();
+        mailbox.stop();
         worker.join();
     }
 };
@@ -391,7 +445,7 @@ bool Runtime::batch_round() {
         if (!avail.empty() && !any_reading && all_pipe_ok(avail)) {
             if (cap <= 0) {
                 // Non-batching split model: pick the next slot round-robin after the in-flight one.
-                const int prev_slot = split_pipe_->cur.load(std::memory_order_acquire)->slots[0];
+                const int prev_slot = split_pipe_->current()->slots[0];
                 int next_b = avail[0];
                 for (int b : avail)
                     if (b > prev_slot) {
@@ -418,7 +472,7 @@ bool Runtime::batch_round() {
                 split_pipe_->launch(std::move(next_job));
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
-            const int total_act = (int) avail.size() + (int) split_pipe_->cur.load(std::memory_order_acquire)->slots.size();
+            const int total_act = (int) avail.size() + (int) split_pipe_->current()->slots.size();
             std::vector<SlotWin> wins;
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
@@ -609,6 +663,8 @@ bool Runtime::batch_round() {
         if (prefix_cap < batch_cap)
             limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
     }
+    BatchRoundScratchLease scratch_lease;
+    BatchRoundScratch& scratch = scratch_lease.get();
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {
@@ -616,20 +672,30 @@ bool Runtime::batch_round() {
         for (const size_t i : group) total += rows[i];
         const int target = slot_session(act[0]).window_rows_class(total);
         if (target >= total) continue;
-        std::vector<int> want(rows);
+        scratch.want.assign(rows.begin(), rows.end());
         for (int over = total - target; over > 0; --over) {
             size_t best = SIZE_MAX;
             for (const size_t i : group)
-                if (want[i] > 1 && bs[(size_t) act[i]].pend.empty() && (best == SIZE_MAX || want[i] >= want[best])) best = i;
+                if (scratch.want[i] > 1 && bs[(size_t) act[i]].pend.empty() &&
+                    (best == SIZE_MAX || scratch.want[i] >= scratch.want[best])) best = i;
             if (best == SIZE_MAX) break;
-            --want[best];
+            --scratch.want[best];
         }
         for (const size_t i : group)
-            if (want[i] < rows[i]) {
-                slot_window_begin(act[i], wins[i], want[i]);
+            if (scratch.want[i] < rows[i]) {
+                slot_window_begin(act[i], wins[i], scratch.want[i]);
                 rows[i] = wins[i].T;
             }
     }
+    // Lease per-group decode storage across rounds. A nested call falls back to local buffers; the lease clears
+    // request and session pointers before this round's windows go out of scope.
+    auto& ss = scratch.ss;
+    auto& rq = scratch.rq;
+    auto& kept = scratch.kept;
+    auto& ds = scratch.ds;
+    auto& anchors = scratch.anchors;
+    auto& dpos = scratch.dpos;
+    auto& dn = scratch.dn;
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
@@ -649,7 +715,8 @@ bool Runtime::batch_round() {
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
-        std::vector<basalt::model::ModelSession*> ss;
+        ss.clear();
+        rq.clear();
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
         basalt::core::WindowParts wp0{}, wp1{};
         const bool have_parts = ss[0]->window_parts(wp0);
@@ -665,7 +732,6 @@ bool Runtime::batch_round() {
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
                 } else {
-                    std::vector<basalt::model::DecodeRequest> rq;
                     for (const size_t i : group) rq.push_back(wins[i].d);
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
@@ -695,11 +761,11 @@ bool Runtime::batch_round() {
         }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
-        std::vector<int> kept;
-        std::vector<basalt::model::ModelSession*> ds;
-        std::vector<int32_t> anchors;
-        std::vector<int64_t> dpos;
-        std::vector<int> dn;
+        kept.clear();
+        ds.clear();
+        anchors.clear();
+        dpos.clear();
+        dn.clear();
         for (const size_t i : group) {
             wins[i].round0 = t0;
             wins[i].tw0 = tw0;
@@ -743,7 +809,7 @@ bool Runtime::batch_round() {
             ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
         // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
-        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+        slot_window_emit_group(act, wins, group);
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());

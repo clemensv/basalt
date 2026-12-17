@@ -417,6 +417,7 @@ set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSO
 # No engine link, no GPU.
 add_executable(split_pipe_teardown_order_test tests/concurrency/split_pipe_teardown_order_test.cpp)
 target_link_libraries(split_pipe_teardown_order_test PRIVATE warnings Threads::Threads)
+target_include_directories(split_pipe_teardown_order_test PRIVATE src/program/serve)
 basalt_embed_manifest(split_pipe_teardown_order_test)
 basalt_cpu_test(NAME split_pipe_teardown_order_test COMMAND split_pipe_teardown_order_test)
 set_tests_properties(split_pipe_teardown_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
