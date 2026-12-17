@@ -2,12 +2,14 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -448,6 +450,145 @@ static void test_buffered_fallback_on_tmpfs() {
     std::cout << "direct_file_async: passed Linux /dev/shm buffered fallback (rejects_direct="
               << (rejects_direct ? "true" : "false") << ")\n";
 }
+
+/// A successful submission owns capacity through completion delivery. Full queues reject promptly, then admit work
+/// again after the caller drains results; wakes remain deliverable even while the read capacity is exhausted.
+static void test_linux_backpressure_and_wait_lifecycle() {
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(1, 'q');
+    constexpr unsigned max_attempts = 8192;
+    void* memory = DirectFile::alloc_aligned((size_t) max_attempts * page);
+    check(memory != nullptr, "backpressure buffer allocation");
+    struct Cleanup {
+        void* memory;
+        ~Cleanup() { DirectFile::free_aligned(memory); }
+    } cleanup{memory};
+
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error, 1), error, "open for backpressure test");
+    Completion c;
+    const auto before = std::chrono::steady_clock::now();
+    check(f.wait(&c, 1, 25) == 0, "empty timed wait returned a completion");
+    check(std::chrono::steady_clock::now() - before < std::chrono::seconds(2), "empty timed wait exceeded its deadline");
+
+    unsigned accepted = 0;
+    for (; accepted < max_attempts; ++accepted) {
+        error.clear();
+        if (!f.submit(0, static_cast<char*>(memory) + (size_t) accepted * page, page, accepted, error)) break;
+    }
+    check(accepted < max_attempts, "bounded dispatch accepted more than its capacity");
+    check(error.find("queue full") != std::string::npos, "backpressure did not identify a full request queue");
+    f.wake();  // A wake is independent of request capacity and cannot be lost behind a full completion ring.
+
+    std::vector<bool> seen(accepted, false);
+    unsigned received = 0, wakes = 0;
+    while (received < accepted || wakes == 0) {
+        Completion batch[7];
+        const int n = f.wait(batch, 7, 5000);
+        check(n > 0, "backpressure drain stalled");
+        for (int i = 0; i < n; ++i) {
+            if (batch[i].tag == DirectFile::WAKE_TAG) {
+                check(batch[i].ok && batch[i].bytes == 0, "backpressure wake was malformed");
+                ++wakes;
+                continue;
+            }
+            check(batch[i].tag < accepted && !seen[batch[i].tag], "backpressure completion repeated or mis-tagged");
+            check(batch[i].ok && batch[i].bytes == page, "backpressure read failed");
+            seen[batch[i].tag] = true;
+            ++received;
+        }
+    }
+    check(wakes == 1, "backpressure wake was lost or duplicated");
+
+    error.clear();
+    check(f.submit(0, memory, page, max_attempts, error), "draining completions did not release submission capacity");
+    check(f.wait(&c, 1, 5000) == 1 && c.tag == max_attempts && c.ok && c.bytes == page,
+          "request after backpressure did not complete");
+
+    std::atomic<int> closed_wait{std::numeric_limits<int>::max()};
+    std::jthread waiter([&] {
+        Completion pending;
+        closed_wait.store(f.wait(&pending, 1, -1), std::memory_order_release);
+    });
+    f.close();
+    waiter.join();
+    check(closed_wait.load(std::memory_order_acquire) == 0, "close did not release an empty infinite wait");
+}
+
+/// Multiple submitters publish into the dispatch ring while several readers publish into the completion ring.
+static void test_linux_interlocked_queue_stress() {
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned producers = 4, per_producer = 2048, requests = producers * per_producer;
+    Fixture fx(1, 'm');
+    void* memory = DirectFile::alloc_aligned((size_t) requests * page);
+    check(memory != nullptr, "interlocked queue buffer allocation");
+    struct Cleanup {
+        void* memory;
+        ~Cleanup() { DirectFile::free_aligned(memory); }
+    } cleanup{memory};
+
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error, 4), error, "open for interlocked queue stress");
+    std::atomic<bool> submitted{true};
+    std::vector<std::thread> senders;
+    for (unsigned producer = 0; producer < producers; ++producer) {
+        senders.emplace_back([&, producer] {
+            std::string local_error;
+            for (unsigned i = 0; i < per_producer; ++i) {
+                const unsigned tag = producer * per_producer + i;
+                while (!f.submit(0, static_cast<char*>(memory) + (size_t) tag * page, page, tag, local_error)) {
+                    if (local_error.find("queue full") != std::string::npos) {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    submitted.store(false, std::memory_order_release);
+                    return;
+                }
+            }
+        });
+    }
+    auto seen = std::make_unique<std::atomic<bool>[]>(requests);
+    for (unsigned i = 0; i < requests; ++i) seen[i].store(false, std::memory_order_relaxed);
+    std::atomic<unsigned> received{0};
+    std::atomic<bool> valid_completions{true};
+    std::vector<std::thread> collectors;
+    for (unsigned i = 0; i < producers; ++i) {
+        collectors.emplace_back([&] {
+            while (received.load(std::memory_order_acquire) < requests) {
+                Completion batch[1];
+                const int n = f.wait(batch, 1, -1);
+                if (n == 0) continue;
+                if (batch[0].tag == DirectFile::WAKE_TAG) continue;
+                if (batch[0].tag >= requests ||
+                    seen[batch[0].tag].exchange(true, std::memory_order_acq_rel) ||
+                    !batch[0].ok || batch[0].bytes != page)
+                    valid_completions.store(false, std::memory_order_release);
+                received.fetch_add(1, std::memory_order_acq_rel);
+                received.notify_all();
+            }
+        });
+    }
+    for (std::thread& sender : senders) sender.join();
+    if (!submitted.load(std::memory_order_acquire)) {
+        received.store(requests, std::memory_order_release);
+        for (unsigned i = 0; i < producers; ++i) f.wake();
+        for (std::thread& collector : collectors) collector.join();
+        check(false, "interlocked queue failed to submit");
+    }
+    unsigned observed = received.load(std::memory_order_acquire);
+    while (observed < requests) {
+        received.wait(observed, std::memory_order_acquire);
+        observed = received.load(std::memory_order_acquire);
+    }
+    // Release any collector that checked the count just before another collector consumed the final read.
+    for (unsigned i = 0; i < producers; ++i) f.wake();
+    for (std::thread& collector : collectors) collector.join();
+    check(valid_completions.load(std::memory_order_acquire), "interlocked completion repeated, mis-tagged or failed");
+    check(received.load(std::memory_order_acquire) == requests, "interlocked collectors lost completions");
+    f.close();
+}
 #endif
 
 /// A read that fails names the OS error: the completion carries its code and `os_error_text` spells it out. A
@@ -531,6 +672,8 @@ int main() {
         std::cout << "direct_file_async: passed Windows close with reads in flight, waits bounded by max\n";
 #else
         test_buffered_fallback_on_tmpfs();
+        test_linux_backpressure_and_wait_lifecycle();
+        test_linux_interlocked_queue_stress();
 #endif
         DirectFile::free_aligned(memory); std::remove(name.c_str());
         std::cout << "direct_file_async: passed queued reads, short EOF, wake, close drain, reopen, beside a view\n";

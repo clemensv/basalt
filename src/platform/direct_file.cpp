@@ -4,12 +4,15 @@
 #include "basalt/platform/file.hpp"
 
 #include <cerrno>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -361,25 +364,162 @@ void DirectFile::wake() {
 // ------------------------------------------------------------------------------------------------ POSIX
 // A pool of threads, each doing blocking O_DIRECT preads, so reads run in parallel (the thread
 // count is the queue depth).
+namespace {
+constexpr size_t kQueueCapacity = 4096;
+constexpr uint64_t kClosedAdmission = uint64_t{1} << 63;
+constexpr uint64_t kAdmissionMask = kClosedAdmission - 1;
+
+/// A bounded MPMC sequence ring. DirectFile's outstanding-request reservation bounds both rings together.
+template <typename T>
+class SequenceQueue {
+    struct alignas(64) Slot {
+        std::atomic<size_t> sequence{0};
+        T value{};
+    };
+
+public:
+    SequenceQueue() : slots_(std::make_unique<Slot[]>(kQueueCapacity)) { reset(); }
+    SequenceQueue(const SequenceQueue&) = delete;
+    SequenceQueue& operator=(const SequenceQueue&) = delete;
+
+    void push_reserved(const T& value) {
+        // Admission already reserved capacity. At wraparound an earlier consumer may still be
+        // copying this particular slot while other consumers have released theirs out of order.
+        const size_t position = push_.fetch_add(1, std::memory_order_relaxed);
+        Slot& slot = slots_[position % kQueueCapacity];
+        while (slot.sequence.load(std::memory_order_acquire) != position) std::this_thread::yield();
+        slot.value = value;
+        slot.sequence.store(position + 1, std::memory_order_release);
+    }
+
+    bool try_pop(T& value) {
+        size_t position = pop_.load(std::memory_order_relaxed);
+        for (;;) {
+            Slot& slot = slots_[position % kQueueCapacity];
+            const size_t sequence = slot.sequence.load(std::memory_order_acquire);
+            const auto difference = static_cast<std::ptrdiff_t>(sequence - (position + 1));
+            if (difference == 0) {
+                if (pop_.compare_exchange_weak(position, position + 1, std::memory_order_relaxed,
+                                               std::memory_order_relaxed))
+                    break;
+            } else if (difference < 0) {
+                return false;
+            } else {
+                position = pop_.load(std::memory_order_relaxed);
+            }
+        }
+
+        Slot& slot = slots_[position % kQueueCapacity];
+        value = slot.value;
+        slot.sequence.store(position + kQueueCapacity, std::memory_order_release);
+        return true;
+    }
+
+    /// Called only after producers, consumers and workers have stopped.
+    void reset() {
+        for (size_t i = 0; i < kQueueCapacity; ++i)
+            slots_[i].sequence.store(i, std::memory_order_relaxed);
+        push_.store(0, std::memory_order_relaxed);
+        pop_.store(0, std::memory_order_relaxed);
+    }
+
+private:
+    std::unique_ptr<Slot[]> slots_;
+    alignas(64) std::atomic<size_t> push_{0};
+    alignas(64) std::atomic<size_t> pop_{0};
+};
+}  // namespace
+
 struct DirectFile::Impl {
     int fd = -1;
-    bool no_buffering = false;
-    uint64_t size = 0;
-    std::mutex mu;
-    std::condition_variable cv_work, cv_done;
-    std::deque<Pending> queue;
-    std::deque<Completion> done;
-    bool stop = false;
+    std::atomic<bool> no_buffering{false};
+    std::atomic<uint64_t> size{0};
+    SequenceQueue<Pending> queue;
+    SequenceQueue<Completion> done;
+    std::atomic<uint64_t> admissions{kClosedAdmission};
+    std::atomic<size_t> outstanding{0};
+    std::atomic<uint32_t> work_epoch{0};
+    std::atomic<uint32_t> done_epoch{0};
+    std::atomic<size_t> done_waiters{0};
+    std::atomic<uint32_t> completion_turn{0};
+    std::atomic<uint64_t> wake_count{0};
+    std::atomic<bool> stop{false};
+    std::mutex done_mu;
+    std::condition_variable cv_done;
     std::vector<std::thread> pool;
 
-    void worker() {
-        std::unique_lock<std::mutex> lk(mu);
+    bool begin_admission() {
+        uint64_t state = admissions.load(std::memory_order_acquire);
         for (;;) {
-            cv_work.wait(lk, [&] { return stop || !queue.empty(); });
-            if (stop && queue.empty()) return;
-            const Pending p = queue.front();
-            queue.pop_front();
-            lk.unlock();
+            if (state & kClosedAdmission) return false;
+            if (admissions.compare_exchange_weak(state, state + 1, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire))
+                return true;
+        }
+    }
+
+    void end_admission() {
+        const uint64_t previous = admissions.fetch_sub(1, std::memory_order_acq_rel);
+        if (previous & kClosedAdmission) admissions.notify_all();
+    }
+
+    bool reserve_outstanding() {
+        size_t count = outstanding.load(std::memory_order_acquire);
+        for (;;) {
+            if (count == kQueueCapacity) return false;
+            if (outstanding.compare_exchange_weak(count, count + 1, std::memory_order_acq_rel,
+                                                  std::memory_order_acquire))
+                return true;
+        }
+    }
+
+    void wake_work(bool all = false) {
+        work_epoch.fetch_add(1, std::memory_order_seq_cst);
+        if (all) work_epoch.notify_all();
+        else work_epoch.notify_one();
+    }
+
+    bool wait_for_work(Pending& pending) {
+        if (queue.try_pop(pending)) return true;
+        if (stop.load(std::memory_order_acquire)) return queue.try_pop(pending);
+
+        for (;;) {
+            const uint32_t epoch = work_epoch.load(std::memory_order_seq_cst);
+            if (queue.try_pop(pending)) {
+                return true;
+            }
+            if (stop.load(std::memory_order_acquire)) {
+                return queue.try_pop(pending);
+            }
+            work_epoch.wait(epoch, std::memory_order_acquire);
+        }
+    }
+
+    void signal_done() {
+        done_epoch.fetch_add(1, std::memory_order_seq_cst);
+        if (done_waiters.load(std::memory_order_seq_cst) == 0) return;
+        // Pair with the waiter's predicate-check-to-sleep handoff without putting a mutex on queue operations.
+        {
+            std::lock_guard<std::mutex> lk(done_mu);
+        }
+        // More than one completion may become visible behind a publication gap. Wake every sleeper so a
+        // max=1 consumer cannot leave another waiter asleep while a completion is already queued.
+        cv_done.notify_all();
+    }
+
+    bool take_wake() {
+        uint64_t count = wake_count.load(std::memory_order_acquire);
+        while (count != 0) {
+            if (wake_count.compare_exchange_weak(count, count - 1, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire))
+                return true;
+        }
+        return false;
+    }
+
+    void worker() {
+        Pending p{};
+        while (wait_for_work(p)) {
             uint32_t total = 0;
             bool ok = true;
             uint32_t os_error = 0;
@@ -395,25 +535,21 @@ struct DirectFile::Impl {
                 }
                 if (got == 0) break;   // end of file
                 total += (uint32_t) got;
-                if (no_buffering && (total % DirectFile::alignment()) != 0) break;   // unaligned short O_DIRECT read is EOF
+                if (no_buffering.load(std::memory_order_relaxed) &&
+                    (total % DirectFile::alignment()) != 0) break;   // unaligned short O_DIRECT read is EOF
             }
-            lk.lock();
-            // only a waiter that found the list empty is blocked, so only the first completion needs to wake it
-            const bool was_empty = done.empty();
-            done.push_back(Completion{p.tag, total, ok, os_error});
-            if (was_empty) cv_done.notify_all();
+            // Every accepted read reserves one completion slot until a waiter removes its result.
+            done.push_reserved(Completion{p.tag, total, ok, os_error});
+            signal_done();
         }
     }
 
     void stop_pool() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv_work.notify_all();
+        stop.store(true, std::memory_order_release);
+        wake_work(true);
         for (std::thread& t : pool) t.join();
         pool.clear();
-        stop = false;
+        stop.store(false, std::memory_order_relaxed);
     }
 };
 
@@ -454,22 +590,34 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         err = "DirectFile: cannot start issuing threads: " + std::string(e.what());
         return false;
     }
+    impl_->admissions.store(0, std::memory_order_release);
     return true;
 }
 
 void DirectFile::close() {
+    impl_->admissions.fetch_or(kClosedAdmission, std::memory_order_acq_rel);
+    impl_->signal_done();  // unblock waits before joining the issuing threads
+    for (;;) {
+        const uint64_t state = impl_->admissions.load(std::memory_order_acquire);
+        if ((state & kAdmissionMask) == 0) break;
+        impl_->admissions.wait(state, std::memory_order_acquire);
+    }
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->no_buffering = false;
     impl_->size = 0;
-    impl_->done.clear();
-    impl_->queue.clear();
+    impl_->queue.reset();
+    impl_->done.reset();
+    impl_->outstanding.store(0, std::memory_order_relaxed);
+    impl_->wake_count.store(0, std::memory_order_relaxed);
 }
 
-bool DirectFile::is_open() const { return impl_->fd >= 0; }
-bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
-uint64_t DirectFile::size() const { return impl_->size; }
+bool DirectFile::is_open() const {
+    return (impl_->admissions.load(std::memory_order_acquire) & kClosedAdmission) == 0;
+}
+bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering.load(std::memory_order_acquire); }
+uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
@@ -477,34 +625,80 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
         err = "DirectFile: unaligned request";
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+    if (!impl_->begin_admission()) { err = "DirectFile: not open"; return false; }
+    struct AdmissionScope {
+        Impl& impl;
+        ~AdmissionScope() { impl.end_admission(); }
+    } admission{*impl_};
+    if (!impl_->reserve_outstanding()) {
+        err = "DirectFile: request queue full";
+        return false;
     }
-    impl_->cv_work.notify_one();
+    impl_->queue.push_reserved(Pending{offset, buffer, length, tag});
+    impl_->wake_work();
     return true;
 }
 
 void DirectFile::wake() {
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->done.push_back(Completion{WAKE_TAG, 0, true});
-    impl_->cv_done.notify_all();
+    if (!impl_->begin_admission()) return;
+    impl_->wake_count.fetch_add(1, std::memory_order_release);
+    impl_->signal_done();
+    impl_->end_admission();
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
-    if (max <= 0 || !is_open()) return 0;
-    std::unique_lock<std::mutex> lk(impl_->mu);
-    if (impl_->done.empty() && timeout_ms != 0) {
-        auto ready = [&] { return !impl_->done.empty(); };
-        if (timeout_ms < 0) impl_->cv_done.wait(lk, ready);
-        else impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
+    if (max <= 0 || !impl_->begin_admission()) return 0;
+    struct AdmissionScope {
+        Impl& impl;
+        ~AdmissionScope() { impl.end_admission(); }
+    } admission{*impl_};
+
+    using clock = std::chrono::steady_clock;
+    const bool timed = timeout_ms > 0;
+    const auto deadline = timed ? clock::now() + std::chrono::milliseconds(timeout_ms) : clock::time_point{};
+    const auto drain = [&] {
+        int n = 0;
+        while (n < max) {
+            Completion completion;
+            const bool wake_first = impl_->wake_count.load(std::memory_order_acquire) != 0 &&
+                                    (impl_->completion_turn.fetch_xor(1, std::memory_order_relaxed) & 1u) != 0;
+            if (wake_first && impl_->take_wake()) completion = Completion{WAKE_TAG, 0, true};
+            else if (impl_->done.try_pop(completion)) impl_->outstanding.fetch_sub(1, std::memory_order_release);
+            else if (impl_->take_wake()) completion = Completion{WAKE_TAG, 0, true};
+            else break;
+            out[n++] = completion;
+        }
+        return n;
+    };
+
+    for (;;) {
+        const int n = drain();
+        if (n > 0 || (impl_->admissions.load(std::memory_order_acquire) & kClosedAdmission)) return n;
+        if (timeout_ms == 0) return 0;
+
+        bool timed_out = false;
+        {
+            impl_->done_waiters.fetch_add(1, std::memory_order_seq_cst);
+            struct WaitRegistration {
+                Impl& impl;
+                ~WaitRegistration() { impl.done_waiters.fetch_sub(1, std::memory_order_seq_cst); }
+            } registration{*impl_};
+
+            const uint32_t epoch = impl_->done_epoch.load(std::memory_order_seq_cst);
+            const int ready_now = drain();
+            if (ready_now > 0) return ready_now;
+            if (impl_->admissions.load(std::memory_order_acquire) & kClosedAdmission) return 0;
+
+            std::unique_lock<std::mutex> lk(impl_->done_mu);
+            const auto ready = [&] {
+                return impl_->done_epoch.load(std::memory_order_seq_cst) != epoch ||
+                       (impl_->admissions.load(std::memory_order_acquire) & kClosedAdmission) != 0;
+            };
+            if (!timed) impl_->cv_done.wait(lk, ready);
+            else timed_out = !impl_->cv_done.wait_until(lk, deadline, ready);
+        }
+        if (timed_out) return 0;
     }
-    int n = 0;
-    while (n < max && !impl_->done.empty()) {
-        out[n++] = impl_->done.front();
-        impl_->done.pop_front();
-    }
-    return n;
 }
 #endif
 
