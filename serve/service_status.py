@@ -139,7 +139,7 @@ class ServiceStatus:
                 if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
                    "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
-                   "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
+                   "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None, "request_id": None,
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
                    "started": None, "path": None, "prompt_ms": None,
@@ -162,6 +162,7 @@ class ServiceStatus:
                            else None,
                            draft_len=round(win_tokens / windows, 2) if windows else None,
                            started=st.get("started"), path=st.get("path"), prompt_ms=st.get("prompt_ms"),
+                           request_id=st.get("request_id"),
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)

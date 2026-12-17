@@ -10,8 +10,9 @@ from serve.service_core import done_line, prompt_tokens_seen, request_timings
 class ServiceFinish:
     """Service's request accounting: what a request writes to the status, the totals, the history and the log."""
 
-    def _start_request(self, st, rate, par, wait_key, path, ids, max_new) -> None:
-        """The request leaves the queue and the engine starts reading its prompt."""
+    def _start_request(self, st, rate, par, wait_key, path, ids, max_new, request_id=None) -> None:
+        """The request leaves the queue and the engine starts reading its prompt. `request_id` is the live request's
+        id (the X-Request-Id the response carries), so a status reader can join the slot to that request."""
         with self.status_lock:
             self.status["queued"] -= 1
             self.waiting.pop(id(wait_key), None)
@@ -21,6 +22,7 @@ class ServiceFinish:
                       window_tokens=None,
                       max_tokens=max_new, slot=None, reused=None, prefill_done=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
+                      request_id=request_id,
                       model=getattr(self.request_ctx, "model", None) or self.model)
             if par:
                 self.live_reqs[id(st)] = (st, rate)
