@@ -112,10 +112,8 @@ class ServiceStatus:
                       "waited_s": round(now - (st.get("started") or now), 1)}
                      for st in waiting + sorted(self.waiting.values(), key=lambda w: w["started"])]
             last = {k: dict(v) for k, v in self.slot_last.items()}
-        reading = [i for i, (st, _) in by_slot.items() if st.get("first_token") is None]
         pre = str((getattr(self.engine, "info", {}) or {}).get("preempted_slots") or "")
         preempted = {int(x) for x in pre.split(",") if x.strip().isdigit()}
-        progress = getattr(self.engine, "progress", None)
         console = getattr(self.engine, "console", None)
         with self.status_lock:      # each slot's last request's start, for an idle slot's console figures
             last_start = {}
@@ -153,7 +151,7 @@ class ServiceStatus:
                 st, rate = by_slot[i]
                 prompt, gen = int(st.get("prompt_tokens") or 0), int(st.get("generated") or 0)
                 decoding = st.get("first_token") is not None
-                done = prompt if decoding else (min(progress[0], prompt) if progress and reading == [i] else None)
+                done = prompt if decoding else st.get("prefill_done")
                 # the finished passes' windows (the engine's own) and the run in progress (counted from its BT lines)
                 windows = (st.get("windows") or 0) + (st.get("run_windows") or 0)
                 win_tokens = (st.get("window_tokens") or 0) + (st.get("run_tokens") or 0)

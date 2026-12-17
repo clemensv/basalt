@@ -137,7 +137,7 @@ class EngineSolo:
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        self._note_read(f)
+                        self._note_read(f, committed=True)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         clock.pp(f[1], self.prefill_tok_s_mean or 0.0)
                     if cancel.is_set():

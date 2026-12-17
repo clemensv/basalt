@@ -19,7 +19,7 @@ class ServiceFinish:
                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                       window_tokens=None,
-                      max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
+                      max_tokens=max_new, slot=None, reused=None, prefill_done=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
                       model=getattr(self.request_ctx, "model", None) or self.model)
             if par:

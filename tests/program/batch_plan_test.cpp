@@ -25,6 +25,23 @@ struct TestClock {
 };
 
 void prompt_windows() {
+    using namespace std::chrono_literals;
+    {
+        using basalt::program::serve::PromptProgressReporter;
+        TestClock::time = TestClock::time_point{};
+        PromptProgressReporter<TestClock> progress(TestClock::now());
+        TestClock::time += 500ms;
+        check(!progress.ready(-1, TestClock::now()), "no completed progress emits nothing");
+        check(progress.ready(12, TestClock::now()), "completed progress emits after the interval");
+        TestClock::time += 499ms;
+        check(!progress.ready(20, TestClock::now()), "changed progress waits for the interval");
+        TestClock::time += 1ms;
+        check(progress.ready(20, TestClock::now()), "the latest completed progress emits at the interval");
+        TestClock::time += 500ms;
+        check(!progress.ready(20, TestClock::now()) && !progress.ready(19, TestClock::now()),
+              "unchanged or regressing progress is not emitted");
+        check(progress.ready(21, TestClock::now()), "unchanged observations do not delay new progress");
+    }
     using basalt::program::serve::prompt_window_queue;
     struct Slot { bool active, stop; };
     std::vector<Slot> slots = {{true, false}, {false, false}};
@@ -63,7 +80,6 @@ void prompt_windows() {
     check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
 
     using basalt::program::serve::prompt_decode_windows;
-    using namespace std::chrono_literals;
     int windows = 0;
     const auto next = [&] { ++windows; TestClock::time += 2ms; return true; };
     const auto ready = [] { return true; };
