@@ -229,7 +229,39 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         }
     }
 
-    // Closing with tickets in flight (reads held back, nobody collecting) returns, and the reader opens again.
+    // Two collectors may wait on the same stable ticket state. Exactly one consumes it; the other
+    // wakes without observing a recycled state or reporting success twice.
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path.string(), kHeader, kRows, 16, 0, err, rb), "same-ticket open: %s", err.c_str());
+        rd.set_injected_delay_us(30000);
+        std::vector<uint32_t> rows = window_rows(rng, 2);
+        std::vector<uint8_t> out(rows.size() * rb);
+        const auto ticket = rd.issue(rows.data(), rows.size(), out.data());
+        std::atomic<bool> start{false}, attempting{false}, second_done{false};
+        bool second_ok = false;
+        std::string second_err;
+        std::thread second([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            attempting.store(true, std::memory_order_release);
+            second_ok = rd.collect(ticket, second_err);
+            second_done.store(true, std::memory_order_release);
+        });
+        start.store(true, std::memory_order_release);
+        while (!attempting.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::string first_err;
+        const bool first_ok = rd.collect(ticket, first_err);
+        second.join();
+        CHECK(first_ok != second_ok, "same ticket: expected exactly one successful collect (%d, %d)", first_ok, second_ok);
+        const std::string& failed_err = first_ok ? second_err : first_err;
+        CHECK(failed_err.find("unknown ticket") != std::string::npos,
+              "same ticket: losing collector returned unexpected error: %s", failed_err.c_str());
+        CHECK(rows_match(rows, out.data(), rb, "same ticket"), "same ticket: output mismatch");
+        CHECK(second_done.load(std::memory_order_acquire), "same ticket: second collector did not finish");
+    }
+
+    // Closing with outstanding reads must also release collectors before a ticket can be recycled.
     {
         ng::PleReader rd;
         std::string err;
@@ -242,8 +274,19 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             p.out.assign(p.rows.size() * rb, 0);
             p.t = rd.issue(p.rows.data(), p.rows.size(), p.out.data());
         }
+        std::atomic<bool> collecting{false};
+        std::string collect_error;
+        bool collected = false;
+        std::thread collector([&] {
+            collecting.store(true, std::memory_order_release);
+            collected = rd.collect(live.back().t, collect_error);
+        });
+        while (!collecting.load(std::memory_order_acquire)) std::this_thread::yield();
         const auto t0 = std::chrono::steady_clock::now();
         rd.close();
+        collector.join();
+        if (collected) rows_match(live.back().rows, live.back().out.data(), rb, "close race");
+        else CHECK(!collect_error.empty(), "cancelled collect needs an error");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         CHECK(ms < 5000, "close with tickets in flight took %.0f ms", ms);
         CHECK(!rd.is_open(), "closed reader reports open");

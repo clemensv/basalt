@@ -7,6 +7,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -106,17 +107,80 @@ struct Use {
     uint32_t bytes;        // the whole row, or its part on this page when the row straddles two pages
 };
 
+/// Keeps common page fanout inline; larger groups spill to a vector.
+struct PageUses {
+    static constexpr size_t inline_capacity = 4;
+    std::array<Use, inline_capacity> inline_uses{};
+    std::vector<Use> overflow;
+    size_t count = 0;
+
+    void push_back(const Use& use) {
+        if (count < inline_capacity) inline_uses[count] = use;
+        else overflow.push_back(use);
+        ++count;
+    }
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    void clear() { count = 0; overflow.clear(); }
+    template <class F> void each(F&& f) const {
+        const size_t in = std::min(count, inline_capacity);
+        for (size_t i = 0; i < in; ++i) f(inline_uses[i]);
+        for (size_t i = inline_capacity; i < count; ++i) f(overflow[i - inline_capacity]);
+    }
+};
+
 struct Job {
     uint64_t offset = 0;   // aligned file offset of one page
     uint32_t ticket = 0;
-    std::vector<Use> uses;
+    PageUses uses;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 };
 
 struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
+    uint32_t collectors = 0;
+    bool collected = false;
+    std::atomic<bool> completed{false};
+    std::condition_variable done;
     std::vector<std::pair<uint32_t, uint8_t*>> split;  // rows read in two parts: cached from `dst` on collect
+};
+
+/// A contiguous scratch vector with stack storage for the small plans used by decode.
+template <class T, size_t Inline>
+struct SmallVector {
+    std::array<T, Inline> local{};
+    std::vector<T> heap;
+    size_t count = 0;
+    bool spilled = false;
+
+    void spill(size_t capacity = 0) {
+        if (spilled) return;
+        heap.reserve(std::max<size_t>({Inline * 2, count + 1, capacity}));
+        for (size_t i = 0; i < count; ++i) heap.push_back(std::move(local[i]));
+        spilled = true;
+    }
+    void reserve(size_t capacity) {
+        if (capacity > Inline && !spilled) spill(capacity);
+        else if (spilled) heap.reserve(capacity);
+    }
+    void push_back(T value) {
+        if (!spilled && count == Inline) spill();
+        if (spilled) heap.push_back(std::move(value));
+        else local[count] = std::move(value);
+        ++count;
+    }
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    T* data() { return spilled ? heap.data() : local.data(); }
+    const T* data() const { return spilled ? heap.data() : local.data(); }
+    T* begin() { return data(); }
+    T* end() { return data() + count; }
+    T& operator[](size_t i) { return data()[i]; }
+    void clear() {
+        if (spilled) heap.clear();
+        count = 0;
+    }
 };
 
 }  // namespace
@@ -124,8 +188,9 @@ struct TicketState {
 // THREADING. One worker thread owns every DirectFile call: it submits queued jobs
 // and reaps completions, so `issue` on the caller's thread only builds jobs and wakes it (the per-read call
 // cost stays off the host loop). `mu` guards everything below except `file`, which only the worker touches
-// (plus `wake`, which is thread-safe), and `done_gen`. The worker holds `mu` only for bookkeeping: it moves queued
-// jobs into slots under it and submits them without it, so an `issue` or `collect` never waits out the submissions.
+// (plus `wake`, which is thread-safe), and per-ticket completion flags. The worker holds `mu` only for
+// bookkeeping: it moves queued jobs into slots under it and submits them without it, so an `issue` or `collect`
+// never waits out the submissions.
 // A slot taken from `free_slots` belongs to the worker until it returns it there.
 struct PleReader::Impl {
     DirectFile file;
@@ -140,7 +205,9 @@ struct PleReader::Impl {
     std::vector<Job> inflight;            // indexed by slot
     std::vector<Completion> delayed;      // completed but held back by fault injection
     std::deque<Job> queue;                // not yet submitted
-    std::unordered_map<uint32_t, TicketState> tickets;
+    std::unordered_map<uint32_t, TicketState*> tickets;
+    std::vector<std::unique_ptr<TicketState>> ticket_pool;
+    std::vector<TicketState*> free_tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
     ReaderStats stats;
@@ -157,8 +224,6 @@ struct PleReader::Impl {
     bool stop = false;
     std::mutex mu;
     std::condition_variable cv_work;      // worker: there is something to submit
-    std::condition_variable cv_done;      // collectors: a ticket may have completed
-    std::atomic<uint64_t> done_gen{0};    // bumped with every cv_done signal, for collectors that spin
     std::thread worker;
     struct Sent {
         uint32_t slot;
@@ -168,17 +233,63 @@ struct PleReader::Impl {
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
-    /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
-    void signal_done() {
-        done_gen.fetch_add(1, std::memory_order_release);
-        cv_done.notify_all();
+    /// Tells collectors for one ticket that its pending count may have changed (`mu` held).
+    void signal_ticket(TicketState& ticket) {
+        if (ticket.collectors == 0) return;
+        ticket.completed.store(true, std::memory_order_release);
+        ticket.done.notify_all();
+    }
+    void decrement_pending(uint32_t id) {
+        const auto it = tickets.find(id);
+        if (it == tickets.end()) return;
+        TicketState& ticket = *it->second;
+        if (ticket.pending > 0 && --ticket.pending == 0) signal_ticket(ticket);
+    }
+    void set_ticket_done(TicketState& ticket) {
+        if (ticket.pending != 0) {
+            ticket.pending = 0;
+            signal_ticket(ticket);
+        }
+    }
+    uint32_t next_ticket_id() {
+        for (;;) {
+            const uint32_t id = next_ticket++;
+            if (next_ticket == 0) next_ticket = 1;
+            if (id != 0 && tickets.find(id) == tickets.end()) return id;
+        }
+    }
+    TicketState& acquire_ticket(uint32_t id) {
+        TicketState* ticket;
+        if (free_tickets.empty()) {
+            auto owned = std::make_unique<TicketState>();
+            ticket = owned.get();
+            ticket_pool.push_back(std::move(owned));
+            if (free_tickets.capacity() < ticket_pool.size())
+                free_tickets.reserve(std::max(ticket_pool.size(), free_tickets.capacity() * 2));
+        } else {
+            ticket = free_tickets.back();
+            free_tickets.pop_back();
+        }
+        ticket->pending = 0;
+        ticket->collectors = 0;
+        ticket->collected = false;
+        ticket->completed.store(false, std::memory_order_relaxed);
+        ticket->split.clear();
+        tickets.emplace(id, ticket);
+        return *ticket;
+    }
+    void release_collector(TicketState& ticket) {
+        if (ticket.collectors > 0) --ticket.collectors;
+        if (ticket.collected && ticket.collectors == 0) {
+            ticket.split.clear();
+            free_tickets.push_back(&ticket);
+        }
     }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
 
     void cancel_queued() {
         for (const Job& job : queue) {
-            auto it = tickets.find(job.ticket);
-            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+            decrement_pending(job.ticket);
         }
         queue.clear();
     }
@@ -230,8 +341,7 @@ struct PleReader::Impl {
                 j.keepalive = false;
             } else {
                 j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                decrement_pending(j.ticket);
             }
             free_slots.push_back(x.slot);
         }
@@ -239,7 +349,6 @@ struct PleReader::Impl {
         if (row_failed) {
             if (error.empty()) error = serr.empty() ? "PleReader: submit failed" : serr;
             cancel_queued();
-            signal_done();
         }
     }
 
@@ -286,31 +395,32 @@ struct PleReader::Impl {
                     platform::os_error_text(c.os_error) + ")";
             cancel_queued();
             j.uses.clear();
-            auto it = tickets.find(j.ticket);
-            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+            decrement_pending(j.ticket);
             free_slots.push_back(s);
             return false;
         }
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
-        for (const Use& u : j.uses) {
+        bool short_read = false;
+        j.uses.each([&](const Use& u) {
             if (u.in_page + u.bytes > c.bytes) {
-                error = "PleReader: short read inside the table";
-                cancel_queued();
-                j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-                free_slots.push_back(s);
-                return false;
+                short_read = true;
             }
+        });
+        if (short_read) {
+            error = "PleReader: short read inside the table";
+            cancel_queued();
+            j.uses.clear();
+            decrement_pending(j.ticket);
+            free_slots.push_back(s);
+            return false;
         }
-        for (const Use& u : j.uses) {
+        j.uses.each([&](const Use& u) {
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
             if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
-        }
-        auto it = tickets.find(j.ticket);
-        if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+        });
+        decrement_pending(j.ticket);
         j.uses.clear();
         free_slots.push_back(s);
         return true;
@@ -366,13 +476,11 @@ struct PleReader::Impl {
             if (error.empty()) submit_queued(lk);
             if (!delayed.empty()) {
                 if (!release_delayed() && error.empty()) error = "PleReader: read failed";
-                signal_done();
             }
             if (!error.empty()) {
-                signal_done();
                 if (!busy()) { cv_work.wait(lk, [&] { return stop; }); break; }
             }
-            if (!busy()) { signal_done(); continue; }
+            if (!busy()) continue;
             // Block in the port WITHOUT the lock, so `issue` can queue work; `issue` wakes us with a packet.
             int timeout = -1;
             double nap_us = 0.0;
@@ -399,8 +507,6 @@ struct PleReader::Impl {
                 for (uint32_t s = 0; s < max_inflight; ++s) {
                     Job& j = inflight[s];
                     if (!j.uses.empty()) {
-                        auto it = tickets.find(j.ticket);
-                        if (it != tickets.end()) it->second.pending = 0;
                         j.uses.clear();
                     }
                     j.keepalive = false;
@@ -408,11 +514,10 @@ struct PleReader::Impl {
                 delayed.clear();
                 free_slots.clear();
                 for (uint32_t s = max_inflight; s-- > 0;) free_slots.push_back(s);
-                signal_done();
+                for (auto& entry : tickets) set_ticket_done(*entry.second);
                 continue;
             }
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
-            signal_done();
         }
     }
 
@@ -498,7 +603,8 @@ void PleReader::close() {
         {
             std::lock_guard<std::mutex> lk(m.mu);
             m.stop = true;
-            m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
+            if (!m.queue.empty() && m.error.empty()) m.error = "PleReader: closed before collection";
+            m.cancel_queued();                     // unsubmitted work is dropped; in-flight reads still drain
         }
         m.cv_work.notify_all();
         m.file.wake();
@@ -516,12 +622,22 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    // Collectors may still be spinning or returning from their ticket's wait. Retire the
+    // mapping under the same lock as collect(); the last collector recycles its own state.
+    std::lock_guard<std::mutex> lk(m.mu);
     m.mapped_data = nullptr;
     m.ram_mode = false;
     m.n_rows = 0;
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
     m.queue.clear();
+    for (auto& entry : m.tickets) {
+        TicketState& ticket = *entry.second;
+        ticket.collected = true;
+        m.set_ticket_done(ticket);
+        ticket.split.clear();
+        if (ticket.collectors == 0) m.free_tickets.push_back(&ticket);
+    }
     m.tickets.clear();
     m.delayed.clear();
     m.inflight.clear();
@@ -565,23 +681,24 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
         }
         std::lock_guard<std::mutex> lk(m.mu);
-        const uint32_t id = m.next_ticket++;
-        if (m.next_ticket == 0) m.next_ticket = 1;
+        const uint32_t id = m.next_ticket_id();
         m.stats.requests += n;
-        m.tickets[id].pending = 0;
+        m.acquire_ticket(id);
         return Ticket{id};
     }
-    // A row the cache misses, by the page it starts on.
-    struct Miss {
-        uint64_t first;
-        uint32_t in_page;
-        uint32_t row;
-        uint8_t* dst;
+    struct Part {
+        uint64_t page;
+        size_t sequence;
+        Use use;
     };
-    std::vector<Miss> miss;
+    struct PagePlan {
+        size_t first;
+        size_t end;
+    };
+    SmallVector<Part, 64> parts;
     std::unique_lock<std::mutex> lk(m.mu);
-    const uint32_t id = m.next_ticket++;
-    if (m.next_ticket == 0) m.next_ticket = 1;
+    const uint32_t id = m.next_ticket_id();
+    TicketState& ticket = m.acquire_ticket(id);
     const double now = now_us();
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
@@ -600,96 +717,81 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
         const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
         const uint64_t first = at / PAGE * PAGE;
-        miss.push_back(Miss{first, (uint32_t) (at - first), rows[i], dst});
+        const uint32_t in_page = (uint32_t) (at - first);
+        const uint32_t head_bytes = std::min(rb, PAGE - in_page);
+        parts.push_back(Part{first, parts.size(), Use{rows[i], in_page, dst, head_bytes}});
+        if (head_bytes < rb) {
+            parts.push_back(Part{first + PAGE, parts.size(), Use{rows[i], 0, dst + head_bytes, rb - head_bytes}});
+            ticket.split.emplace_back(rows[i], dst);
+        }
     }
-    if (miss.empty()) {
-        m.tickets[id].pending = 0;
+    if (parts.size() == 0) {
         lk.unlock();
         if (rearm) m.cv_work.notify_one();   // the keep-alive had lapsed: start it again
         return Ticket{id};
     }
-    // the ticket is known before its reads are planned; it completes once every page it counts is read
-    m.tickets[id].pending = 1;
     lk.unlock();
-    // Expand every missed row into its 1 (or 2, when straddling a 4 KiB boundary) page slices, then sort and group
-    // by page offset so any second page of a straddling row coalesces with rows starting on that same page.
-    struct Part {
-        uint64_t page;
-        Use use;
-    };
-    std::vector<Part> parts;
-    parts.reserve(miss.size() + miss.size() / 16 + 1);
-    std::vector<std::pair<uint32_t, uint8_t*>> split;
-    for (const Miss& x : miss) {
-        const uint32_t head_bytes = std::min(rb, PAGE - x.in_page);
-        parts.push_back(Part{x.first, Use{x.row, x.in_page, x.dst, head_bytes}});
-        if (head_bytes < rb) {
-            parts.push_back(Part{x.first + PAGE, Use{x.row, 0, x.dst + head_bytes, rb - head_bytes}});
-            split.emplace_back(x.row, x.dst);
-        }
+    // Sort and group slices by page; the same plan array also carries the randomized read order.
+    std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) {
+        return a.page != b.page ? a.page < b.page : a.sequence < b.sequence;
+    });
+    SmallVector<PagePlan, 64> pages;
+    for (size_t i = 0; i < parts.size();) {
+        size_t end = i + 1;
+        while (end < parts.size() && parts[end].page == parts[i].page) ++end;
+        pages.push_back(PagePlan{i, end});
+        i = end;
     }
-    std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.page < b.page; });
-    std::vector<uint32_t> start;          // the first entry of `parts` for each unique page, then the end
-    start.reserve(parts.size() + 1);
-    for (size_t i = 0; i < parts.size(); ++i)
-        if (i == 0 || parts[i].page != parts[i - 1].page) start.push_back((uint32_t) i);
-    const size_t pages = start.size();
-    start.push_back((uint32_t) parts.size());
+    const size_t page_count = pages.size();
     // The reads go out in a pseudo-random order over the whole request: a drive serves scattered pages faster
     // than one ascending sweep, and two adjacent pages read together stall each other. The order depends only
     // on the page count (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
-    std::vector<uint32_t> order(pages);
-    for (size_t i = 0; i < pages; ++i) order[i] = (uint32_t) i;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
-    for (size_t i = pages; i > 1; --i) {
+    for (size_t i = page_count; i > 1; --i) {
         seed += 0x9E3779B97F4A7C15ull;
         uint64_t z = seed;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
         z ^= z >> 31;
-        std::swap(order[i - 1], order[(size_t) (z % i)]);
+        std::swap(pages[i - 1], pages[(size_t) (z % i)]);
     }
     // Planned reads go to the worker in batches while the rest are planned, so the drive starts at once.
     constexpr size_t kBatch = 1024;
-    std::vector<Job> jobs;
-    jobs.reserve(std::min(pages, kBatch));
+    SmallVector<Job, 16> jobs;
+    jobs.reserve(std::min(page_count, kBatch));
     bool first_batch = true;
-    const uint64_t dedup = parts.size() - pages;
-    auto flush = [&](bool last) {
+    const uint64_t dedup = parts.size() - page_count;
+    auto flush = [&] {
         lk.lock();
-        TicketState& ts = m.tickets[id];
         if (first_batch) {
-            ts.pending = (uint32_t) pages;
-            ts.split = std::move(split);
+            ticket.pending = (uint32_t) page_count;
             m.stats.dedup_rows += dedup;
         }
         first_batch = false;
         // after a read failed the reader takes no more work: these pages count as done (collect reports it)
         const bool failed = !m.error.empty();
-        if (failed) ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) jobs.size());
-        else for (Job& j : jobs) m.queue.push_back(std::move(j));
+        if (failed) {
+            ticket.pending -= std::min<uint32_t>(ticket.pending, (uint32_t) jobs.size());
+            if (ticket.pending == 0) m.signal_ticket(ticket);
+        } else for (size_t i = 0; i < jobs.size(); ++i) m.queue.push_back(std::move(jobs[i]));
         const bool any = !failed && !jobs.empty();
-        if (failed) m.signal_done();
         jobs.clear();
         lk.unlock();
         if (any) {
             m.cv_work.notify_one();
             m.file.wake();                         // in case the worker is blocked in the port
-        } else if (last && pages == 0) {
-            m.signal_done();
         }
     };
-    for (size_t p = 0; p < pages; ++p) {
-        if (jobs.size() == kBatch) flush(false);
-        const uint32_t a = start[order[p]], b = start[order[p] + 1];
+    for (size_t p = 0; p < page_count; ++p) {
+        if (jobs.size() == kBatch) flush();
+        const PagePlan plan = pages[p];
         Job j;
         j.ticket = id;
-        j.offset = parts[a].page;
-        j.uses.reserve(b - a);
-        for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
+        j.offset = parts[plan.first].page;
+        for (size_t i = plan.first; i < plan.end; ++i) j.uses.push_back(parts[i].use);
         jobs.push_back(std::move(j));
     }
-    flush(true);
+    flush();
     return Ticket{id};
 }
 
@@ -697,7 +799,7 @@ bool PleReader::ready(Ticket t) const {
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lk(m.mu);
     const auto it = m.tickets.find(t.id);
-    return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
+    return it == m.tickets.end() || it->second->pending == 0 || !m.error.empty();
 }
 
 bool PleReader::collect(Ticket t, std::string& err) {
@@ -706,32 +808,35 @@ bool PleReader::collect(Ticket t, std::string& err) {
     std::unique_lock<std::mutex> lk(m.mu);
     auto it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
+    TicketState& ticket = *it->second;
+    ++ticket.collectors;
     const auto done = [&] {
-        const auto current = m.tickets.find(t.id);
-        return current == m.tickets.end() || current->second.pending == 0;
+        return ticket.pending == 0 || ticket.collected;
     };
     // Spin before sleeping: a decode ticket completes within a few page reads, and a thread woken from the
     // condition variable resumes late and often on another core. The lock is only taken when the worker signals.
     if (!done()) {
         core::SpinWait spin;
-        while (!done() && now_us() - start < COLLECT_SPIN_US) {
-            const uint64_t gen = m.done_gen.load(std::memory_order_acquire);
-            lk.unlock();
-            while (m.done_gen.load(std::memory_order_acquire) == gen && now_us() - start < COLLECT_SPIN_US) spin();
-            lk.lock();
-        }
-        m.cv_done.wait(lk, done);
+        lk.unlock();
+        while (!ticket.completed.load(std::memory_order_acquire) && now_us() - start < COLLECT_SPIN_US) spin();
+        lk.lock();
+        ticket.done.wait(lk, done);
     }
-    it = m.tickets.find(t.id);
-    if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    if (!m.error.empty()) {   // the ticket's reads are done: it goes, as on success
-        err = m.error;
-        m.tickets.erase(it);
+    if (ticket.collected) {
+        err = "PleReader: unknown ticket";
+        m.release_collector(ticket);
         return false;
     }
-    for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
+    ticket.collected = true;
+    m.tickets.erase(t.id);
+    if (!m.error.empty()) {   // the ticket's reads are done: it goes, as on success
+        err = m.error;
+        m.release_collector(ticket);
+        return false;
+    }
+    for (const auto& [row, dst] : ticket.split) m.cache.insert(row, dst);
     m.stats.wait_us += now_us() - start;
-    m.tickets.erase(it);
+    m.release_collector(ticket);
     return true;
 }
 
