@@ -3,6 +3,9 @@
 How several conversations share one pass through the weights, for engine contributors. A model that follows this page gets
 batched slots from the shared engine; the rest of it is the model's state and its stateful kernels.
 
+For the experimental dispatch and split-pipeline changes, see the
+[interlocked handoffs review, measurements and rerun instructions](interlocked-handoffs.md).
+
 ## The idea
 
 Every model already runs windows of 2 to 8 rows for speculative verify: the anchor and its drafts go through the weights in
